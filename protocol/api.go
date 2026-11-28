@@ -7,9 +7,10 @@ const (
 	PathPeers    = "/v1/peers"
 	PathGroups   = "/v1/groups"
 	PathWebhooks = "/v1/webhooks"
-	PathICE      = "/v1/ice"   // peer token
-	PathLinks    = "/v1/links" // peer token
-	PathGun      = "/gun"      // peer token
+	PathProject  = "/v1/project" // secret key: the key's own project"
+	PathICE      = "/v1/ice"     // peer token
+	PathLinks    = "/v1/links"   // peer token
+	PathGun      = "/gun"        // peer token
 )
 
 // Plan names.
@@ -34,14 +35,24 @@ type Peer struct {
 	ProjectID string            `json:"project_id"`
 	Metadata  map[string]string `json:"metadata"`
 	Groups    []string          `json:"groups"`
-	Online    bool              `json:"online"`
-	LastSeen  time.Time         `json:"last_seen,omitzero"`
-	CreatedAt time.Time         `json:"created_at"`
+	// RelayRate caps the peer's relayed speed, bytes per second per relay
+	// socket; 0 leaves the project's limit. It never raises that limit.
+	RelayRate int64     `json:"relay_rate,omitempty"`
+	Online    bool      `json:"online"`
+	LastSeen  time.Time `json:"last_seen,omitzero"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 type CreatePeerRequest struct {
-	Metadata map[string]string `json:"metadata,omitempty"`
-	Groups   []string          `json:"groups,omitempty"`
+	Metadata  map[string]string `json:"metadata,omitempty"`
+	Groups    []string          `json:"groups,omitempty"`
+	RelayRate int64             `json:"relay_rate,omitempty"`
+}
+
+// UpdatePeerRequest changes a peer. A field left out is kept.
+type UpdatePeerRequest struct {
+	// RelayRate: bytes per second per relay socket; 0 removes the cap.
+	RelayRate *int64 `json:"relay_rate,omitempty"`
 }
 
 type CreateTokenRequest struct {
@@ -60,13 +71,12 @@ type ListPeersResponse struct {
 	Next string `json:"next,omitempty"`
 }
 
-// WebhookEndpoint receives the project's events. Secret is only returned
-// when the endpoint is created.
+// WebhookEndpoint receives the project's events, signed with litescale's
+// webhook key (see SignatureHeader).
 type WebhookEndpoint struct {
 	ID        string    `json:"id"`
 	URL       string    `json:"url"`
 	Events    []string  `json:"events"`
-	Secret    string    `json:"secret,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
 }
 
@@ -94,7 +104,10 @@ type ICEResponse struct {
 
 // Link is one open connection as seen by one of its ends.
 type Link struct {
-	PeerID          string        `json:"peer_id"`
+	PeerID string `json:"peer_id"`
+	// Label is the application's name for the connection (Conn.SetLabel),
+	// at most MaxLabel bytes: which room, network or stream it carries.
+	Label           string        `json:"label,omitempty"`
 	LocalCandidate  string        `json:"local_candidate"`
 	RemoteCandidate string        `json:"remote_candidate"`
 	Relayed         bool          `json:"relayed"`
@@ -104,9 +117,15 @@ type Link struct {
 	Since           time.Time     `json:"since"`
 }
 
+// MaxLabel bounds Link.Label.
+const MaxLabel = 128
+
 type LinksReport struct {
 	Links []Link `json:"links"`
 }
+
+// MaxLinksQuery bounds the peers of one GET /v1/links.
+const MaxLinksQuery = 500
 
 // Project is returned by the admin API.
 type Project struct {

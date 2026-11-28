@@ -39,9 +39,15 @@ type cachedSource struct {
 func cache(src TokenSource) *cachedSource { return &cachedSource{src: src} }
 
 func (c *cachedSource) Token(ctx context.Context) (string, error) {
+	return c.fresh(ctx, refreshMargin)
+}
+
+// fresh returns a token that lives at least minLife more, asking the
+// source for a new one when the cached one does not.
+func (c *cachedSource) fresh(ctx context.Context, minLife time.Duration) (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.tok != "" && time.Until(c.exp) > refreshMargin {
+	if c.tok != "" && time.Until(c.exp) > max(minLife, refreshMargin) {
 		return c.tok, nil
 	}
 	tok, err := c.src.Token(ctx)

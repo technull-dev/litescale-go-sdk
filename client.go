@@ -74,6 +74,7 @@ type Client struct {
 	key     string
 	baseURL string
 	http    *http.Client
+	hooks   webhookKeys // see ParseWebhook
 }
 
 // ClientOption configures a Client.
@@ -102,13 +103,31 @@ type CreatePeerParams struct {
 	Metadata map[string]string
 	// Groups the peer starts in.
 	Groups []string
+	// RelayRate caps the peer's relayed speed, in bytes per second per
+	// relay socket (0: the project's limit). It can only lower the
+	// project's limit: use it to give a platform's own free tier a slower
+	// relay than its paying users.
+	RelayRate int64
 }
 
 // CreatePeer registers a peer. Store the returned ID with the user or
 // device it belongs to.
 func (c *Client) CreatePeer(ctx context.Context, p CreatePeerParams) (*Peer, error) {
 	var out Peer
-	err := c.do(ctx, http.MethodPost, protocol.PathPeers, protocol.CreatePeerRequest{Metadata: p.Metadata, Groups: p.Groups}, &out)
+	err := c.do(ctx, http.MethodPost, protocol.PathPeers, protocol.CreatePeerRequest{Metadata: p.Metadata, Groups: p.Groups, RelayRate: p.RelayRate}, &out)
+	return &out, err
+}
+
+// UpdatePeerParams changes a peer; a nil field is kept.
+type UpdatePeerParams struct {
+	// RelayRate replaces the peer's relay rate cap; 0 removes it. It
+	// applies to the peer's next relay socket.
+	RelayRate *int64
+}
+
+func (c *Client) UpdatePeer(ctx context.Context, id string, p UpdatePeerParams) (*Peer, error) {
+	var out Peer
+	err := c.do(ctx, http.MethodPatch, protocol.PathPeers+"/"+url.PathEscape(id), protocol.UpdatePeerRequest{RelayRate: p.RelayRate}, &out)
 	return &out, err
 }
 
@@ -182,13 +201,20 @@ type PeerLinks struct {
 	Online     bool      `json:"online"`
 	ReportedAt time.Time `json:"reported_at"`
 	Links      []Link    `json:"links"`
-	Relay      *struct {
-		Plan          string `json:"plan"`
-		Active        int64  `json:"active"`
-		SentBytes     int64  `json:"sent_bytes"`
-		ReceivedBytes int64  `json:"received_bytes"`
-		DroppedBytes  int64  `json:"dropped_bytes"`
-	} `json:"relay,omitempty"`
+	// Relay is nil when the peer used no relay this period.
+	Relay *RelayUsage `json:"relay,omitempty"`
+}
+
+// RelayUsage is a peer's traffic through the TURN relay in one period, the
+// calendar month (UTC), as the relay counts it.
+type RelayUsage struct {
+	Plan          string `json:"plan"`
+	Period        string `json:"period"`      // "2026-11"
+	Active        int64  `json:"active"`      // relay sockets open now
+	Allocations   int64  `json:"allocations"` // relay sockets opened this period
+	SentBytes     int64  `json:"sent_bytes"`
+	ReceivedBytes int64  `json:"received_bytes"`
+	DroppedBytes  int64  `json:"dropped_bytes"` // over the rate or the quota
 }
 
 func (c *Client) PeerLinks(ctx context.Context, id string) (*PeerLinks, error) {
@@ -197,8 +223,23 @@ func (c *Client) PeerLinks(ctx context.Context, id string) (*PeerLinks, error) {
 	return &out, err
 }
 
-// CreateWebhook subscribes url to events (none means all). The returned
-// endpoint's Secret signs every delivery; it is shown only once.
+// Links is PeerLinks for many peers in one call (at most
+// protocol.MaxLinksQuery). Ids that are not the project's peers are left
+// out of the result.
+func (c *Client) Links(ctx context.Context, ids ...string) ([]PeerLinks, error) {
+	if len(ids) == 0 {
+		return []PeerLinks{}, nil
+	}
+	q := url.Values{"peer": ids}
+	var out struct {
+		Peers []PeerLinks `json:"peers"`
+	}
+	err := c.do(ctx, http.MethodGet, protocol.PathLinks+"?"+q.Encode(), nil, &out)
+	return out.Peers, err
+}
+
+// CreateWebhook subscribes url to events (none means all). Deliveries are
+// signed with litescale's webhook key; check them with ParseWebhook.
 func (c *Client) CreateWebhook(ctx context.Context, url string, events ...string) (*WebhookEndpoint, error) {
 	var out WebhookEndpoint
 	err := c.do(ctx, http.MethodPost, protocol.PathWebhooks, protocol.CreateWebhookRequest{URL: url, Events: events}, &out)
@@ -232,7 +273,9 @@ func doJSON(ctx context.Context, hc *http.Client, method, url, bearer string, in
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", protocol.TokenScheme+" "+bearer)
+	if bearer != "" {
+		req.Header.Set("Authorization", protocol.TokenScheme+" "+bearer)
+	}
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}

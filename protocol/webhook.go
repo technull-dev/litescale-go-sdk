@@ -1,9 +1,8 @@
 package protocol
 
 import (
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/hex"
+	"crypto/ed25519"
+	"encoding/base64"
 	"errors"
 	"strconv"
 	"strings"
@@ -14,6 +13,11 @@ import (
 const (
 	EventPeerOnline  = "peer.online"
 	EventPeerOffline = "peer.offline"
+	// EventWebhookKeyRotated tells every endpoint that litescale signs
+	// webhooks with a new key (Data.KeyID). It is signed with the previous
+	// key, which receivers already have; the SDK fetches the new one when
+	// it gets it. It goes to every endpoint, whatever its Events.
+	EventWebhookKeyRotated = "webhook_key.rotated"
 )
 
 // Event is a webhook body.
@@ -27,15 +31,28 @@ type Event struct {
 
 // EventData is the subject of an event.
 type EventData struct {
-	PeerID   string            `json:"peer_id"`
+	PeerID   string            `json:"peer_id,omitempty"`
 	Metadata map[string]string `json:"metadata,omitempty"`
 	// Seq increases with every presence change of a peer. A receiver that
 	// keeps the last seq per peer can drop events that arrive late.
-	Seq int64 `json:"seq"`
+	Seq int64 `json:"seq,omitempty"`
+	// KeyID is the new signing key, in webhook_key.rotated.
+	KeyID string `json:"key_id,omitempty"`
 }
 
-// SignatureHeader carries "t=<unix seconds>,v1=<hex hmac>".
-const SignatureHeader = "Litescale-Signature"
+// Webhook signatures.
+//
+// litescale signs every webhook with its Ed25519 key:
+//
+//	Litescale-Signature: t=<unix seconds>,k=<key id>,ed25519=<base64url signature of "<t>.<body>">
+//
+// The public keys are at GET /v1/webhook-keys, for anyone: the current one,
+// and the ones it replaced until their grace period ends.
+const (
+	SignatureHeader  = "Litescale-Signature"
+	PathWebhookKeys  = "/v1/webhook-keys"
+	AlgorithmEd25519 = "ed25519"
+)
 
 // DefaultTolerance is how old a signed webhook may be.
 const DefaultTolerance = 5 * time.Minute
@@ -44,55 +61,98 @@ var (
 	ErrNoSignature  = errors.New("litescale: missing webhook signature")
 	ErrBadSignature = errors.New("litescale: webhook signature does not match")
 	ErrTooOld       = errors.New("litescale: webhook timestamp outside tolerance")
+	ErrUnknownKey   = errors.New("litescale: webhook signed with an unknown key")
 )
 
-func mac(secret string, t int64, body []byte) string {
-	h := hmac.New(sha256.New, []byte(secret))
-	h.Write([]byte(strconv.FormatInt(t, 10)))
-	h.Write([]byte("."))
-	h.Write(body)
-	return hex.EncodeToString(h.Sum(nil))
+// WebhookKey is one of litescale's webhook signing keys.
+type WebhookKey struct {
+	ID        string `json:"id"`
+	Algorithm string `json:"algorithm"`  // "ed25519"
+	PublicKey string `json:"public_key"` // base64url, 32 bytes
+	// Active is the key webhooks are signed with now. The others were
+	// replaced, and are listed until ExpiresAt so that events signed
+	// before the rotation still verify.
+	Active    bool      `json:"active"`
+	CreatedAt time.Time `json:"created_at"`
+	ExpiresAt time.Time `json:"expires_at,omitzero"`
 }
 
-// Sign returns the SignatureHeader value for body sent at t.
-func Sign(secret string, t time.Time, body []byte) string {
-	ts := t.Unix()
-	return "t=" + strconv.FormatInt(ts, 10) + ",v1=" + mac(secret, ts, body)
-}
-
-// Verify checks a SignatureHeader value against body.
-func Verify(secret, header string, body []byte, tolerance time.Duration, now time.Time) error {
-	if header == "" {
-		return ErrNoSignature
+// Key decodes PublicKey.
+func (k WebhookKey) Key() (ed25519.PublicKey, error) {
+	b, err := base64.RawURLEncoding.DecodeString(k.PublicKey)
+	if err != nil || len(b) != ed25519.PublicKeySize || k.Algorithm != AlgorithmEd25519 {
+		return nil, errors.New("litescale: malformed webhook key " + k.ID)
 	}
-	var ts int64
-	var sigs []string
+	return ed25519.PublicKey(b), nil
+}
+
+type WebhookKeysResponse struct {
+	Keys []WebhookKey `json:"keys"`
+}
+
+// EncodeKey is how a public key appears in WebhookKey.PublicKey.
+func EncodeKey(pub ed25519.PublicKey) string { return base64.RawURLEncoding.EncodeToString(pub) }
+
+func signedMessage(t int64, body []byte) []byte {
+	msg := make([]byte, 0, 21+len(body))
+	msg = strconv.AppendInt(msg, t, 10)
+	msg = append(msg, '.')
+	return append(msg, body...)
+}
+
+// Sign returns the SignatureHeader value for body sent at t, signed with
+// key keyID.
+func Sign(priv ed25519.PrivateKey, keyID string, t time.Time, body []byte) string {
+	ts := t.Unix()
+	sig := ed25519.Sign(priv, signedMessage(ts, body))
+	return "t=" + strconv.FormatInt(ts, 10) + ",k=" + keyID + ",ed25519=" + base64.RawURLEncoding.EncodeToString(sig)
+}
+
+// ParseSignature splits a SignatureHeader value.
+func ParseSignature(header string) (t int64, keyID string, sig []byte, err error) {
+	if header == "" {
+		return 0, "", nil, ErrNoSignature
+	}
 	for part := range strings.SplitSeq(header, ",") {
 		k, v, _ := strings.Cut(strings.TrimSpace(part), "=")
 		switch k {
 		case "t":
-			n, err := strconv.ParseInt(v, 10, 64)
-			if err != nil {
-				return ErrBadSignature
+			if t, err = strconv.ParseInt(v, 10, 64); err != nil {
+				return 0, "", nil, ErrBadSignature
 			}
-			ts = n
-		case "v1":
-			sigs = append(sigs, v)
+		case "k":
+			keyID = v
+		case "ed25519":
+			if sig, err = base64.RawURLEncoding.DecodeString(v); err != nil {
+				return 0, "", nil, ErrBadSignature
+			}
 		}
 	}
-	if ts == 0 || len(sigs) == 0 {
+	if t == 0 || keyID == "" || len(sig) != ed25519.SignatureSize {
+		return 0, "", nil, ErrBadSignature
+	}
+	return t, keyID, sig, nil
+}
+
+// Verify checks a SignatureHeader value against body with the public key
+// lookup finds for its key id. It returns ErrUnknownKey when lookup has
+// none, so the caller can fetch the keys again and retry.
+func Verify(lookup func(keyID string) (ed25519.PublicKey, bool), header string, body []byte, tolerance time.Duration, now time.Time) error {
+	t, keyID, sig, err := ParseSignature(header)
+	if err != nil {
+		return err
+	}
+	pub, ok := lookup(keyID)
+	if !ok {
+		return ErrUnknownKey
+	}
+	if !ed25519.Verify(pub, signedMessage(t, body), sig) {
 		return ErrBadSignature
 	}
 	if tolerance > 0 {
-		if d := now.Sub(time.Unix(ts, 0)); d > tolerance || d < -tolerance {
+		if d := now.Sub(time.Unix(t, 0)); d > tolerance || d < -tolerance {
 			return ErrTooOld
 		}
 	}
-	want := mac(secret, ts, body)
-	for _, s := range sigs {
-		if hmac.Equal([]byte(s), []byte(want)) {
-			return nil
-		}
-	}
-	return ErrBadSignature
+	return nil
 }

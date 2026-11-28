@@ -14,9 +14,8 @@ const TokenScheme = "Bearer"
 
 // Prefixes tell the kinds of credential apart.
 const (
-	SecretKeyPrefix     = "sk_"
-	PeerTokenPrefix     = "pt_"
-	WebhookSecretPrefix = "whsec_"
+	SecretKeyPrefix = "sk_"
+	PeerTokenPrefix = "pt_"
 )
 
 // MaxTokenTTL bounds a peer token's lifetime.

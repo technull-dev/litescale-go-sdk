@@ -20,5 +20,6 @@
 //	conn, err := node.Dial(ctx, otherID) // net.Conn
 //
 // litescale tells the backend when a peer comes online or goes offline by
-// webhook; ParseWebhook checks the signature.
+// webhook; Client.ParseWebhook checks that litescale signed it, with
+// litescale's public keys, which it fetches and caches itself.
 package litescale
