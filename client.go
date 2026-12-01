@@ -11,7 +11,6 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"time"
 
 	"litescale.io/sdk/protocol"
 )
@@ -21,17 +20,38 @@ const DefaultBaseURL = "https://api.litescale.io"
 
 // Re-exported wire types.
 type (
-	Peer            = protocol.Peer
-	Token           = protocol.Token
-	WebhookEndpoint = protocol.WebhookEndpoint
-	Event           = protocol.Event
-	Link            = protocol.Link
+	Project            = protocol.Project
+	Session            = protocol.Session
+	SessionLimits      = protocol.SessionLimits
+	Connection         = protocol.Connection
+	WebhookEndpoint    = protocol.WebhookEndpoint
+	Event              = protocol.Event
+	EventData          = protocol.EventData
+	SessionRequest     = protocol.SessionRequest
+	SessionDecision    = protocol.SessionDecision
+	ConnectionRequest  = protocol.ConnectionRequest
+	ConnectionDecision = protocol.ConnectionDecision
+	UpdateProject      = protocol.UpdateProjectRequest
 )
 
 // Event types.
 const (
-	EventPeerOnline  = protocol.EventPeerOnline
-	EventPeerOffline = protocol.EventPeerOffline
+	EventSessionStarted        = protocol.EventSessionStarted
+	EventSessionEnded          = protocol.EventSessionEnded
+	EventConnectionEstablished = protocol.EventConnectionEstablished
+	EventConnectionFailed      = protocol.EventConnectionFailed
+	EventConnectionStatus      = protocol.EventConnectionStatus
+	EventConnectionClosed      = protocol.EventConnectionClosed
+)
+
+// Connection paths and relay policies.
+const (
+	PathDirect  = protocol.PathDirect
+	PathRelayed = protocol.PathRelayed
+
+	RelayAllow  = protocol.RelayAllow
+	RelayNever  = protocol.RelayNever
+	RelayAlways = protocol.RelayAlways
 )
 
 // Errors an *Error matches with errors.Is.
@@ -67,14 +87,16 @@ func (e *Error) Is(target error) bool {
 	return false
 }
 
-// Client calls the litescale API with a project's secret key. Use it only
-// on servers; the key must never reach a device. A Client is safe for
-// concurrent use.
+// Client is the platform backend's side of litescale, with the project's
+// secret key: it answers litescale's authorization calls and receives its
+// events (Handler), and sees and ends sessions and connections. Use it only
+// on servers; the secret key must never reach a device. A Client is safe
+// for concurrent use.
 type Client struct {
 	key     string
 	baseURL string
 	http    *http.Client
-	hooks   webhookKeys // see ParseWebhook
+	hooks   webhookKeys // see VerifyWebhook
 }
 
 // ClientOption configures a Client.
@@ -96,150 +118,75 @@ func NewClient(secretKey string, opts ...ClientOption) *Client {
 	return c
 }
 
-// CreatePeerParams describes a new peer.
-type CreatePeerParams struct {
-	// Metadata is returned with the peer and in its webhook events, so the
-	// platform can map a peer back to its user or device.
-	Metadata map[string]string
-	// Groups the peer starts in.
-	Groups []string
-	// RelayRate caps the peer's relayed speed, in bytes per second per
-	// relay socket (0: the project's limit). It can only lower the
-	// project's limit: use it to give a platform's own free tier a slower
-	// relay than its paying users.
-	RelayRate int64
+// Project returns the secret key's project: its publishable key (for your
+// devices), auth URL and settings.
+func (c *Client) Project(ctx context.Context) (*Project, error) {
+	var p Project
+	err := c.do(ctx, http.MethodGet, protocol.PathProject, nil, &p)
+	return &p, err
 }
 
-// CreatePeer registers a peer. Store the returned ID with the user or
-// device it belongs to.
-func (c *Client) CreatePeer(ctx context.Context, p CreatePeerParams) (*Peer, error) {
-	var out Peer
-	err := c.do(ctx, http.MethodPost, protocol.PathPeers, protocol.CreatePeerRequest{Metadata: p.Metadata, Groups: p.Groups, RelayRate: p.RelayRate}, &out)
-	return &out, err
+// UpdateProject changes the project's settings; nil fields are kept. Set
+// AuthURL to where your Handler is mounted: litescale denies every session
+// until it is set.
+func (c *Client) UpdateProject(ctx context.Context, u UpdateProject) (*Project, error) {
+	var p Project
+	err := c.do(ctx, http.MethodPatch, protocol.PathProject, u, &p)
+	return &p, err
 }
 
-// UpdatePeerParams changes a peer; a nil field is kept.
-type UpdatePeerParams struct {
-	// RelayRate replaces the peer's relay rate cap; 0 removes it. It
-	// applies to the peer's next relay socket.
-	RelayRate *int64
+// Sessions returns the devices connected now, those of one peer when peer
+// is not "".
+func (c *Client) Sessions(ctx context.Context, peer string) ([]Session, error) {
+	var out protocol.ListSessionsResponse
+	err := c.do(ctx, http.MethodGet, protocol.PathSessions+query("peer", peer), nil, &out)
+	return out.Sessions, err
 }
 
-func (c *Client) UpdatePeer(ctx context.Context, id string, p UpdatePeerParams) (*Peer, error) {
-	var out Peer
-	err := c.do(ctx, http.MethodPatch, protocol.PathPeers+"/"+url.PathEscape(id), protocol.UpdatePeerRequest{RelayRate: p.RelayRate}, &out)
-	return &out, err
+// TerminateSession disconnects a peer's device; its connections end. It
+// may connect again: litescale will ask AuthorizeSession.
+func (c *Client) TerminateSession(ctx context.Context, peer string) error {
+	return c.do(ctx, http.MethodDelete, protocol.PathSessions+"/"+url.PathEscape(peer), nil, nil)
 }
 
-func (c *Client) GetPeer(ctx context.Context, id string) (*Peer, error) {
-	var out Peer
-	err := c.do(ctx, http.MethodGet, protocol.PathPeers+"/"+url.PathEscape(id), nil, &out)
-	return &out, err
+// Connections returns the live connections, those of one peer (either
+// end) when peer is not "".
+func (c *Client) Connections(ctx context.Context, peer string) ([]Connection, error) {
+	var out protocol.ListConnectionsResponse
+	err := c.do(ctx, http.MethodGet, protocol.PathConnections+query("peer", peer), nil, &out)
+	return out.Connections, err
 }
 
-// ListPeers returns one page of the project's peers, in id order, after the
-// cursor ("" for the first page), and the cursor of the next page ("" on
-// the last one).
-func (c *Client) ListPeers(ctx context.Context, after string, limit int) ([]Peer, string, error) {
-	q := url.Values{}
-	if after != "" {
-		q.Set("after", after)
+// ClosedConnections returns recently closed connections, newest first (at
+// most limit, up to 1000), those of one peer when peer is not "".
+func (c *Client) ClosedConnections(ctx context.Context, peer string, limit int) ([]Connection, error) {
+	q := url.Values{"state": {protocol.StateClosed}}
+	if peer != "" {
+		q.Set("peer", peer)
 	}
 	if limit > 0 {
 		q.Set("limit", strconv.Itoa(limit))
 	}
-	var out protocol.ListPeersResponse
-	err := c.do(ctx, http.MethodGet, protocol.PathPeers+"?"+q.Encode(), nil, &out)
-	return out.Peers, out.Next, err
+	var out protocol.ListConnectionsResponse
+	err := c.do(ctx, http.MethodGet, protocol.PathConnections+"?"+q.Encode(), nil, &out)
+	return out.Connections, err
 }
 
-// DeletePeer removes a peer. Its tokens stop working at once.
-func (c *Client) DeletePeer(ctx context.Context, id string) error {
-	return c.do(ctx, http.MethodDelete, protocol.PathPeers+"/"+url.PathEscape(id), nil, nil)
-}
-
-// CreateToken mints a token a device connects with, valid for ttl (one
-// minute to seven days; 0 means 24 hours).
-func (c *Client) CreateToken(ctx context.Context, peerID string, ttl time.Duration) (*Token, error) {
-	var out Token
-	err := c.do(ctx, http.MethodPost, protocol.PathPeers+"/"+url.PathEscape(peerID)+"/tokens",
-		protocol.CreateTokenRequest{TTLSeconds: int64(ttl / time.Second)}, &out)
+// Connection returns one connection, live or recently closed.
+func (c *Client) Connection(ctx context.Context, id string) (*Connection, error) {
+	var out Connection
+	err := c.do(ctx, http.MethodGet, protocol.PathConnections+"/"+url.PathEscape(id), nil, &out)
 	return &out, err
 }
 
-// AddToGroup lets peerID reach every other peer in group. Groups are
-// whatever the platform needs: a team, a room, a private network.
-func (c *Client) AddToGroup(ctx context.Context, group, peerID string) (*Peer, error) {
-	var out Peer
-	err := c.do(ctx, http.MethodPut, groupPath(group, peerID), nil, &out)
-	return &out, err
+// TerminateConnection ends a connection: both devices are told to close
+// it, and relayed traffic stops at once.
+func (c *Client) TerminateConnection(ctx context.Context, id string) error {
+	return c.do(ctx, http.MethodDelete, protocol.PathConnections+"/"+url.PathEscape(id), nil, nil)
 }
 
-func (c *Client) RemoveFromGroup(ctx context.Context, group, peerID string) (*Peer, error) {
-	var out Peer
-	err := c.do(ctx, http.MethodDelete, groupPath(group, peerID), nil, &out)
-	return &out, err
-}
-
-// GroupPeers lists the ids of a group's peers.
-func (c *Client) GroupPeers(ctx context.Context, group string) ([]string, error) {
-	var out struct {
-		Peers []string `json:"peers"`
-	}
-	err := c.do(ctx, http.MethodGet, protocol.PathGroups+"/"+url.PathEscape(group)+"/peers", nil, &out)
-	return out.Peers, err
-}
-
-func groupPath(group, peer string) string {
-	return protocol.PathGroups + "/" + url.PathEscape(group) + "/peers/" + url.PathEscape(peer)
-}
-
-// PeerLinks is a peer's open connections, as the peer last reported them,
-// and its traffic through the relay.
-type PeerLinks struct {
-	PeerID     string    `json:"peer_id"`
-	Online     bool      `json:"online"`
-	ReportedAt time.Time `json:"reported_at"`
-	Links      []Link    `json:"links"`
-	// Relay is nil when the peer used no relay this period.
-	Relay *RelayUsage `json:"relay,omitempty"`
-}
-
-// RelayUsage is a peer's traffic through the TURN relay in one period, the
-// calendar month (UTC), as the relay counts it.
-type RelayUsage struct {
-	Plan          string `json:"plan"`
-	Period        string `json:"period"`      // "2026-11"
-	Active        int64  `json:"active"`      // relay sockets open now
-	Allocations   int64  `json:"allocations"` // relay sockets opened this period
-	SentBytes     int64  `json:"sent_bytes"`
-	ReceivedBytes int64  `json:"received_bytes"`
-	DroppedBytes  int64  `json:"dropped_bytes"` // over the rate or the quota
-}
-
-func (c *Client) PeerLinks(ctx context.Context, id string) (*PeerLinks, error) {
-	var out PeerLinks
-	err := c.do(ctx, http.MethodGet, protocol.PathPeers+"/"+url.PathEscape(id)+"/links", nil, &out)
-	return &out, err
-}
-
-// Links is PeerLinks for many peers in one call (at most
-// protocol.MaxLinksQuery). Ids that are not the project's peers are left
-// out of the result.
-func (c *Client) Links(ctx context.Context, ids ...string) ([]PeerLinks, error) {
-	if len(ids) == 0 {
-		return []PeerLinks{}, nil
-	}
-	q := url.Values{"peer": ids}
-	var out struct {
-		Peers []PeerLinks `json:"peers"`
-	}
-	err := c.do(ctx, http.MethodGet, protocol.PathLinks+"?"+q.Encode(), nil, &out)
-	return out.Peers, err
-}
-
-// CreateWebhook subscribes url to events (none means all). Deliveries are
-// signed with litescale's webhook key; check them with ParseWebhook.
+// CreateWebhook registers an endpoint for events (all of them, or the
+// listed types). Your Handler can serve it.
 func (c *Client) CreateWebhook(ctx context.Context, url string, events ...string) (*WebhookEndpoint, error) {
 	var out WebhookEndpoint
 	err := c.do(ctx, http.MethodPost, protocol.PathWebhooks, protocol.CreateWebhookRequest{URL: url, Events: events}, &out)
@@ -254,6 +201,13 @@ func (c *Client) ListWebhooks(ctx context.Context) ([]WebhookEndpoint, error) {
 
 func (c *Client) DeleteWebhook(ctx context.Context, id string) error {
 	return c.do(ctx, http.MethodDelete, protocol.PathWebhooks+"/"+url.PathEscape(id), nil, nil)
+}
+
+func query(k, v string) string {
+	if v == "" {
+		return ""
+	}
+	return "?" + url.Values{k: {v}}.Encode()
 }
 
 func (c *Client) do(ctx context.Context, method, path string, in, out any) error {
@@ -279,6 +233,7 @@ func doJSON(ctx context.Context, hc *http.Client, method, url, bearer string, in
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	req.Header.Set(protocol.HeaderClient, clientInfo("server"))
 	resp, err := hc.Do(req)
 	if err != nil {
 		return err

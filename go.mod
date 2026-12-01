@@ -3,15 +3,12 @@ module litescale.io/sdk
 go 1.27.0
 
 require (
-	ella.to/gundb v0.0.0-20261118040328-9ea3341c3f2f
 	ella.to/pipe v0.3.2
+	github.com/coder/websocket v1.8.14
 )
 
 require (
-	github.com/coder/websocket v1.8.14 // indirect
 	github.com/google/uuid v1.6.0 // indirect
-	github.com/klauspost/compress v1.17.11 // indirect
-	github.com/lxzan/gws v1.10.2 // indirect
 	github.com/pion/datachannel v1.6.2 // indirect
 	github.com/pion/dtls/v3 v3.1.8 // indirect
 	github.com/pion/ice/v4 v4.4.2 // indirect

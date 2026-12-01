@@ -84,15 +84,16 @@ func (c *Client) lookupKey(id string) (ed25519.PublicKey, bool) {
 	return k, ok
 }
 
-// ParseWebhook reads a webhook request, checks that litescale signed it
+// ParseWebhook reads an event request, checks that litescale signed it
 // (with the public keys it fetches and caches itself) and that it is for
 // this client's project, and returns the event. Answer 2xx quickly once it
-// returns nil error; litescale retries anything else.
+// returns nil error; litescale retries anything else. Handler does this
+// for you.
 //
-// The same event may arrive more than once, and an offline may arrive
-// before the online that preceded it: keep the highest Data.Seq per peer
-// and ignore events with a lower one. A webhook_key.rotated event needs
-// nothing from you: the SDK has already fetched the new key.
+// The same event may arrive more than once, and events may arrive out of
+// order: dedupe by ID, and keep the highest Data.Seq per session or
+// connection. A webhook_key.rotated event needs nothing from you: the SDK
+// has already fetched the new key.
 func (c *Client) ParseWebhook(r *http.Request) (*Event, error) {
 	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	if err != nil {
@@ -104,11 +105,32 @@ func (c *Client) ParseWebhook(r *http.Request) (*Event, error) {
 // VerifyWebhook is ParseWebhook for a body already read; signature is the
 // Litescale-Signature header.
 func (c *Client) VerifyWebhook(ctx context.Context, body []byte, signature string) (*Event, error) {
+	if err := c.verify(ctx, body, signature); err != nil {
+		return nil, err
+	}
+	var ev Event
+	if err := json.Unmarshal(body, &ev); err != nil {
+		return nil, err
+	}
+	if err := c.checkProject(ev.ProjectID); err != nil {
+		return nil, err
+	}
+	if ev.Type == protocol.EventWebhookKeyRotated {
+		// Signed with the key it replaces, so it is genuine: fetch the new
+		// one now. If that fails, the first event signed with it will.
+		c.refetch(ctx, true)
+	}
+	return &ev, nil
+}
+
+// verify checks a signed body from litescale: its signature, with the
+// keys fetched (and refetched once for a key it does not know yet).
+func (c *Client) verify(ctx context.Context, body []byte, signature string) error {
 	c.hooks.mu.Lock()
 	if c.hooks.loaded.IsZero() {
 		if err := c.loadKeysLocked(ctx); err != nil {
 			c.hooks.mu.Unlock()
-			return nil, err
+			return err
 		}
 	}
 	c.hooks.mu.Unlock()
@@ -118,25 +140,19 @@ func (c *Client) VerifyWebhook(ctx context.Context, body []byte, signature strin
 		// A key newer than the cache (a rotation notice that never came).
 		err = protocol.Verify(c.lookupKey, signature, body, protocol.DefaultTolerance, time.Now())
 	}
-	if err != nil {
-		return nil, err
-	}
-	var ev Event
-	if err := json.Unmarshal(body, &ev); err != nil {
-		return nil, err
-	}
+	return err
+}
+
+// checkProject refuses a genuine litescale request for another project:
+// every project's are signed with the same key.
+func (c *Client) checkProject(id string) error {
 	c.hooks.mu.Lock()
 	project := c.hooks.project
 	c.hooks.mu.Unlock()
-	if ev.ProjectID != project {
-		return nil, fmt.Errorf("%w: %s", ErrWrongProject, ev.ProjectID)
+	if id != project {
+		return fmt.Errorf("%w: %s", ErrWrongProject, id)
 	}
-	if ev.Type == protocol.EventWebhookKeyRotated {
-		// Signed with the key it replaces, so it is genuine: fetch the new
-		// one now. If that fails, the first event signed with it will.
-		c.refetch(ctx, true)
-	}
-	return &ev, nil
+	return nil
 }
 
 // refetch loads the keys again and reports whether it did. Unless force

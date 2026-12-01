@@ -9,16 +9,29 @@ import (
 	"time"
 )
 
-// Event types.
+// Event types: what litescale tells the platform's backend, after the
+// fact. Events are signed (SignatureHeader), retried until a 2xx answer,
+// and may arrive more than once or out of order: Data.Seq orders the
+// events of one session or connection.
 const (
-	EventPeerOnline  = "peer.online"
-	EventPeerOffline = "peer.offline"
+	EventSessionStarted        = "session.started"
+	EventSessionEnded          = "session.ended" // Data.Reason
+	EventConnectionEstablished = "connection.established"
+	EventConnectionFailed      = "connection.failed" // Data.Reason; never for a deny
+	EventConnectionStatus      = "connection.status" // every project StatusInterval, and on a path change
+	EventConnectionClosed      = "connection.closed" // Data.Reason
 	// EventWebhookKeyRotated tells every endpoint that litescale signs
 	// webhooks with a new key (Data.KeyID). It is signed with the previous
 	// key, which receivers already have; the SDK fetches the new one when
 	// it gets it. It goes to every endpoint, whatever its Events.
 	EventWebhookKeyRotated = "webhook_key.rotated"
 )
+
+// EventTypes lists the events an endpoint may subscribe to.
+var EventTypes = []string{
+	EventSessionStarted, EventSessionEnded,
+	EventConnectionEstablished, EventConnectionFailed, EventConnectionStatus, EventConnectionClosed,
+}
 
 // Event is a webhook body.
 type Event struct {
@@ -29,12 +42,28 @@ type Event struct {
 	Data      EventData `json:"data"`
 }
 
-// EventData is the subject of an event.
+// EventData is the subject of an event: a session (SessionID, PeerID) or a
+// connection (ConnID, From, To).
 type EventData struct {
-	PeerID   string            `json:"peer_id,omitempty"`
-	Metadata map[string]string `json:"metadata,omitempty"`
-	// Seq increases with every presence change of a peer. A receiver that
-	// keeps the last seq per peer can drop events that arrive late.
+	SessionID string            `json:"session_id,omitempty"`
+	PeerID    string            `json:"peer_id,omitempty"`
+	Metadata  map[string]string `json:"metadata,omitempty"`
+
+	ConnID        string  `json:"conn_id,omitempty"`
+	From          string  `json:"from,omitempty"`
+	To            string  `json:"to,omitempty"`
+	Path          string  `json:"path,omitempty"` // PathDirect, PathRelayed
+	BytesSent     uint64  `json:"bytes_sent,omitempty"`
+	BytesReceived uint64  `json:"bytes_received,omitempty"`
+	Rate          float64 `json:"rate,omitempty"` // bytes per second, both ways
+	RTTMillis     int64   `json:"rtt_ms,omitempty"`
+	DurationMs    int64   `json:"duration_ms,omitempty"` // connection.closed
+
+	// Reason says why a session ended or a connection failed or closed
+	// (Reason* constants).
+	Reason string `json:"reason,omitempty"`
+	// Seq increases with every event of one session or connection: keep
+	// the highest and drop lower ones that arrive late.
 	Seq int64 `json:"seq,omitempty"`
 	// KeyID is the new signing key, in webhook_key.rotated.
 	KeyID string `json:"key_id,omitempty"`

@@ -49,12 +49,17 @@ func TestSignVerify(t *testing.T) {
 	}
 }
 
-func TestSignalField(t *testing.T) {
-	f := SignalField("peer_a", "123")
-	if SenderOf(f) != "peer_a" {
-		t.Fatalf("sender of %q", f)
+func TestTighter(t *testing.T) {
+	if TighterRate(0, 5) != 5 || TighterRate(7, 0) != 7 || TighterRate(7, 5) != 5 || TighterRate(0, 0) != 0 {
+		t.Fatal("TighterRate")
 	}
-	if ValidPeerID("a:b") || ValidPeerID("a/b") || ValidPeerID("") || !ValidPeerID("peer_x") {
+	if TighterRelay(RelayAllow, RelayAlways) != RelayAlways || TighterRelay(RelayAlways, RelayNever) != RelayNever || TighterRelay("", "") != RelayAllow {
+		t.Fatal("TighterRelay")
+	}
+}
+
+func TestValidPeerID(t *testing.T) {
+	if ValidPeerID("a/b") || ValidPeerID("a b") || ValidPeerID("") || !ValidPeerID("user:42") || !ValidPeerID("peer_x") {
 		t.Fatal("ValidPeerID")
 	}
 }
