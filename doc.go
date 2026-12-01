@@ -1,25 +1,42 @@
-// Package litescale connects the devices of any platform peer to peer.
+// Package litescale connects the devices of any platform peer to peer, with
+// the platform's own backend as the only authority on who may connect.
 //
-// A platform's backend holds the secret key and uses a Client: it creates a
-// peer for each device or user session, puts peers that may talk to each
-// other in a group, and mints short-lived tokens for its devices.
+// litescale stores no users. When a device connects, litescale asks the
+// backend who it is (AuthorizeSession); when it dials another device,
+// litescale asks the backend whether they may connect, now
+// (AuthorizeConnection). The backend answers through one http.Handler:
 //
-//	c := litescale.NewClient(os.Getenv("LITESCALE_SECRET_KEY"))
-//	peer, err := c.CreatePeer(ctx, litescale.CreatePeerParams{
-//		Metadata: map[string]string{"user_id": user.ID},
-//		Groups:   []string{"team_42"},
-//	})
-//	tok, err := c.CreateToken(ctx, peer.ID, 24*time.Hour)
+//	client := litescale.NewClient(os.Getenv("LITESCALE_SECRET_KEY"))
+//	http.Handle("/litescale", client.Handler(litescale.Hooks{
+//		AuthorizeSession: func(ctx context.Context, r *litescale.SessionRequest) litescale.SessionDecision {
+//			user, err := auth.Verify(r.Credential) // your own credential
+//			if err != nil {
+//				return litescale.DenySession("not logged in")
+//			}
+//			return litescale.AllowSession(user.ID)
+//		},
+//		AuthorizeConnection: func(ctx context.Context, r *litescale.ConnectionRequest) litescale.ConnectionDecision {
+//			if !friends(r.From, r.To) {
+//				return litescale.DenyConnection("not friends")
+//			}
+//			return litescale.AllowConnection()
+//		},
+//		OnEvent: func(ctx context.Context, ev *litescale.Event) { ... },
+//	}))
 //
-// A device connects with its token and gets net.Conns to the other peers,
-// direct when the network allows it and through litescale's TURN relay
-// when it does not:
+// A device connects with the project's publishable key and the credential
+// your app gave it, and gets net.Conns to other devices, direct when the
+// network allows it and through litescale's relay when it does not:
 //
-//	node, err := litescale.Connect(ctx, litescale.WithToken(tok.Token))
-//	ln, err := node.Listen()            // net.Listener
-//	conn, err := node.Dial(ctx, otherID) // net.Conn
+//	node, err := litescale.Connect(ctx,
+//		litescale.ProjectKey("pk_..."),
+//		litescale.Credential(func(ctx context.Context) (string, error) { return app.Token(ctx) }))
+//	conn, err := node.Dial(ctx, "user_7") // asks your backend first
+//	ln, err := node.Listen()              // the other side: ln.Accept()
 //
-// litescale tells the backend when a peer comes online or goes offline by
-// webhook; Client.ParseWebhook checks that litescale signed it, with
-// litescale's public keys, which it fetches and caches itself.
+// The backend sees and controls everything: litescale sends signed events
+// (session.started, connection.established, connection.status,
+// connection.closed...), and Client lists sessions and connections and
+// ends any of them (TerminateConnection, TerminateSession). Nothing is
+// reusable: every Dial is a new question to the backend.
 package litescale

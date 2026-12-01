@@ -2,10 +2,11 @@
 
 [![Go Reference](https://pkg.go.dev/badge/litescale.io/sdk.svg)](https://pkg.go.dev/litescale.io/sdk)
 
-Peer-to-peer connections between the devices of your platform. Your backend
-creates peers and mints tokens; your devices connect with a token and get
-plain `net.Conn`s to each other, direct when the network allows it and
-through litescale's TURN relay when it does not.
+Peer-to-peer connections between your users' devices, with **your backend as
+the only authority**. litescale stores no users: when a device connects, it
+asks your backend who it is; when a device dials another, it asks your backend
+whether they may connect, now. Devices get plain `net.Conn`s, direct when the
+network allows it and through litescale's relay when it does not.
 
 ```sh
 go get litescale.io/sdk
@@ -17,142 +18,124 @@ Requires Go 1.27 or later.
 
 | Where | Holds | Uses |
 |---|---|---|
-| Your backend | the project's **secret key** (`sk_...`) | `litescale.Client`: peers, groups, tokens, webhooks |
-| Each device | a short-lived **peer token** from your backend | `litescale.Node`: `Dial`, `Listen`, presence |
+| Your backend | the project's **secret key** (`sk_...`) | `litescale.Client`: one `Handler` answering litescale, plus list and terminate |
+| Each device | the project's **publishable key** (`pk_...`, public) and **your own credential** (your JWT, session token) | `litescale.Node`: `Connect`, `Dial`, `Listen` |
 
-Peers can only reach peers they share a **group** with. The secret key never
-leaves your servers.
+```
+device ──hello {pk, your credential}──▶ litescale ──authorize.session──▶ your backend
+device ──dial "user_7"────────────────▶ litescale ──authorize.connection─▶ your backend
+device ◀═════════ direct (or relayed) net.Conn ═════════▶ device
+                                         litescale ──events──▶ your backend
+```
 
-## Backend: create peers and tokens
+No answer from your backend is a deny: litescale fails closed.
+
+## Your backend
 
 ```go
-package main
+client := litescale.NewClient(os.Getenv("LITESCALE_SECRET_KEY"))
 
-import (
-	"context"
-	"os"
-	"time"
+http.Handle("/litescale", client.Handler(litescale.Hooks{
+	// A device connects: who is it? Name the peer and set its limits.
+	AuthorizeSession: func(ctx context.Context, r *litescale.SessionRequest) litescale.SessionDecision {
+		user, err := auth.Verify(r.Credential) // whatever your app gave the device
+		if err != nil {
+			return litescale.DenySession("not logged in")
+		}
+		d := litescale.AllowSession(user.ID)
+		d.Limits = litescale.SessionLimits{MaxConnections: 8, RelayBandwidth: 1 << 20}
+		return d
+	},
+	// A device dials another: may they connect, now?
+	AuthorizeConnection: func(ctx context.Context, r *litescale.ConnectionRequest) litescale.ConnectionDecision {
+		if !friends(r.From, r.To) {
+			return litescale.DenyConnection("not friends")
+		}
+		return litescale.AllowConnection()
+	},
+	// After the fact: signed, retried until a 2xx, possibly repeated.
+	OnEvent: func(ctx context.Context, ev *litescale.Event) {
+		log.Println(ev.Type, ev.Data.ConnID, ev.Data.Path, ev.Data.Reason)
+	},
+}))
 
-	"litescale.io/sdk"
+// Once: tell litescale where to ask, and where to send events.
+url := "https://api.example.com/litescale"
+client.UpdateProject(ctx, litescale.UpdateProject{AuthURL: &url})
+client.CreateWebhook(ctx, url)
+```
+
+The Handler checks every request's Ed25519 signature (it fetches and caches
+litescale's public keys) and that it is for your project.
+
+At any moment:
+
+```go
+live, _ := client.Connections(ctx, "user_42")    // direct or relayed, bytes, rate, RTT
+client.TerminateConnection(ctx, live[0].ID)      // both devices close it; relayed traffic stops at once
+client.TerminateSession(ctx, "user_42")          // disconnect a device (it may reconnect: asked again)
+closed, _ := client.ClosedConnections(ctx, "", 100)
+```
+
+## A device
+
+```go
+node, err := litescale.Connect(ctx,
+	litescale.ProjectKey("pk_..."),
+	litescale.Credential(func(ctx context.Context) (string, error) {
+		return app.SessionToken(ctx) // asked again on every reconnect
+	}),
 )
 
-func main() {
-	ctx := context.Background()
-	c := litescale.NewClient(os.Getenv("LITESCALE_SECRET_KEY"))
-
-	// One peer per device or user session. Metadata comes back with the
-	// peer and in its webhook events.
-	peer, err := c.CreatePeer(ctx, litescale.CreatePeerParams{
-		Metadata: map[string]string{"user_id": "u_123"},
-		Groups:   []string{"team_42"},
-	})
-	if err != nil {
-		panic(err)
-	}
-
-	// Hand this token to the device (1 minute to 7 days; 0 means 24h).
-	tok, err := c.CreateToken(ctx, peer.ID, 24*time.Hour)
-	if err != nil {
-		panic(err)
-	}
-	_ = tok.Token
+conn, err := node.Dial(ctx, "user_7", litescale.WithPayload("room-42"))
+switch {
+case errors.Is(err, litescale.ErrDenied):      // your backend said no
+case errors.Is(err, litescale.ErrPeerOffline): // user_7 has no session
 }
+
+ln, _ := node.Listen() // the other side: a net.Listener
+in, _ := ln.Accept()
 ```
 
-Groups can change at any time with `AddToGroup`, `RemoveFromGroup` and
-`GroupPeers`. API errors match `ErrUnauthorized`, `ErrNotFound`, `ErrInvalid`
-and `ErrPlanLimit` with `errors.Is`.
+A `*litescale.Conn` is a `net.Conn` (so `net/http`, gRPC, TLS work over it),
+plus `ID()`, `Peer()`, `Path()` (`direct` or `relayed`), `Payload()`,
+`Done()` and `Err()` (`ErrTerminated` when your backend ended it). Every dial
+is a new question to your backend: to talk again after a connection closes,
+the initiator dials again.
 
-## Device: connect to other peers
+The node reconnects by itself (with a fresh credential) when its session
+drops, and reports telemetry; `WithAllowPeer` adds the device's own filter on
+inbound connections.
 
-```go
-node, err := litescale.Connect(ctx, litescale.WithToken(token))
-if err != nil {
-	return err
-}
-defer node.Close()
+## Limits, set by your backend
 
-// Accept connections from peers in your groups.
-ln, err := node.Listen() // net.Listener
-go func() {
-	for {
-		conn, err := ln.Accept() // net.Conn
-		if err != nil {
-			return
-		}
-		go handle(conn)
-	}
-}()
+| Field | On | Effect |
+|---|---|---|
+| `MaxConnections` | session | connections open at once, dialed and accepted |
+| `RelayBandwidth` | session, connection | bytes/s per direction on relayed traffic; direct is never limited |
+| `Relay` | session, connection | `RelayAllow` (default), `RelayNever` (direct only), `RelayAlways` (hide addresses) |
 
-// Or dial one.
-conn, err := node.Dial(ctx, otherPeerID) // net.Conn
-```
+A connection's decision can only tighten its sessions' limits.
 
-Because these are ordinary `net.Conn`s and a `net.Listener`, anything built
-on them works peer to peer: `http.Serve(ln, mux)`, gRPC, your own protocol.
+## Events
 
-Devices that run longer than one token lives should fetch fresh tokens from
-your backend:
-
-```go
-node, err := litescale.Connect(ctx, litescale.WithTokenSource(
-	litescale.TokenFunc(func(ctx context.Context) (string, error) {
-		return fetchTokenFromMyBackend(ctx)
-	}),
-))
-```
-
-The node asks for a new token before the current one expires and on every
-reconnect, and keeps open connections across TURN credential rotations.
-
-Other things a `Node` does:
-
-- `node.Presence(ctx, peerID)` and `node.Watch(peerID, fn)`: whether a peer is online.
-- `node.Links()`: open connections and whether each is direct or relayed.
-- Options: `WithAllowPeer` (filter inbound peers), `WithRelayOnly`,
-  `WithDialTimeout`, `WithLogger`, `WithServer` (self-hosted server).
-
-## Webhooks: presence on your backend
-
-litescale tells your backend when a peer comes online or goes offline. Every
-webhook is signed with litescale's Ed25519 key; `ParseWebhook` fetches and
-caches the public keys, checks the signature and that the event belongs to
-your project:
-
-```go
-// Register once: c.CreateWebhook(ctx, "https://example.com/litescale",
-//	litescale.EventPeerOnline, litescale.EventPeerOffline)
-
-http.HandleFunc("/litescale", func(w http.ResponseWriter, r *http.Request) {
-	ev, err := c.ParseWebhook(r)
-	if err != nil {
-		http.Error(w, "bad signature", http.StatusBadRequest)
-		return
-	}
-	switch ev.Type {
-	case litescale.EventPeerOnline:
-		// ev.Data.PeerID, ev.Data.Metadata
-	case litescale.EventPeerOffline:
-	}
-	w.WriteHeader(http.StatusNoContent)
-})
-```
-
-Events can arrive more than once or out of order: keep the highest
-`ev.Data.Seq` per peer and ignore lower ones. Key rotations are handled by
-the SDK. Call `c.LoadWebhookKeys(ctx)` at startup to fetch keys early.
+`session.started`, `session.ended`, `connection.established`,
+`connection.failed`, `connection.status` (every project interval, and at once
+when the path changes), `connection.closed`. Dedupe by `ev.ID`; keep the
+highest `ev.Data.Seq` per session or connection.
 
 ## Packages
 
 | Import | Contents |
 |---|---|
-| `litescale.io/sdk` | `Client`, `Node`, webhooks, token sources |
-| `litescale.io/sdk/protocol` | the wire contract with the server: API types, peer token claims, webhook signatures |
+| `litescale.io/sdk` | `Client` (backend), `Handler`, `Node` and `Conn` (devices) |
+| `litescale.io/sdk/protocol` | the wire contract: authorization calls and decisions, the device protocol, events, signatures |
 
 ## Versioning
 
 Releases are tagged `vX.Y.Z` in this repository; `litescale.Version` holds
-the current one. Before v1, minor versions may change the API.
+the current one. Before v1, minor versions may change the API: v0.2.0 moved
+authority to your backend (no more peers, groups or peer tokens).
 
 ## License
 
